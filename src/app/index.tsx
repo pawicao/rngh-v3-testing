@@ -1,6 +1,36 @@
-import { StyleSheet, Text, useWindowDimensions, View } from "react-native";
+/**
+ * Minimal repro for the pinch-block-pager gesture conflict.
+ *
+ * Scenario that triggers the bug:
+ *   1. Pinch to zoom in (zoom > 1) on an item → release
+ *   2. Pinch to zoom out below 1x on the same item → release (snaps back to 1x)
+ *   3. Try to swipe/scroll the FlatList by dragging on the inner colored box
+ *   → Expected: FlatList scrolls
+ *   → Actual: FlatList does NOT scroll; the inner area is unresponsive
+ *
+ * Swiping on the outer grey padding area (outside the coloured box) still works
+ * because that region is outside the inner GestureDetector.
+ *
+ * Key wiring (verbatim from the carousel, pre-fix):
+ *   - FlatList wrapped in <GestureDetector gesture={pagerNativeGesture}>
+ *   - Each item: useSimultaneousGestures(pinch, pan, doubleTap)
+ *   - pinch: block: pagerNativeGesture
+ *   - pan:   block: pagerNativeGesture, enabled: isZoomed
+ *
+ * Dependencies:
+ *   react-native-gesture-handler ^3.0.0-beta.3
+ *   react-native-reanimated       4.x
+ */
+
+import { useState } from "react";
 import {
   FlatList,
+  StyleSheet,
+  Text,
+  View,
+  useWindowDimensions,
+} from "react-native";
+import {
   GestureDetector,
   GestureHandlerRootView,
   useNativeGesture,
@@ -8,150 +38,281 @@ import {
   usePinchGesture,
   useSimultaneousGestures,
   useTapGesture,
-  type NativeGesture,
 } from "react-native-gesture-handler";
 import Animated, {
+  DerivedValue,
+  SharedValue,
+  useAnimatedReaction,
   useAnimatedStyle,
   useDerivedValue,
   useSharedValue,
+  withSpring,
 } from "react-native-reanimated";
+import { scheduleOnRN } from "react-native-worklets";
 
-/** Matches `Carousel` — same object is used on the pager and as `block` on item gestures. */
-const PAGER_NATIVE_GESTURE_CONFIG = {} as const;
+// ─── constants ───────────────────────────────────────────────────────────────
 
-const REPRO_PAGE_KEYS = ["0", "1", "2", "3", "4"] as const;
+const ZOOM_EPSILON = 0.001;
+const MIN_SCALE = 0.8;
+const MAX_SCALE = 6;
+const SPRING = { overshootClamping: true } as const;
 
-type ZoomablePageProps = {
-  pageWidth: number;
-  pageHeight: number;
-  pagerNativeGesture: NativeGesture;
-  label: string;
+const COLORS = ["#E57373", "#81C784", "#64B5F6", "#FFD54F", "#BA68C8"];
+const ITEMS = COLORS.map((color, i) => ({ id: String(i), color }));
+
+const VIEWABILITY_CONFIG = {
+  itemVisiblePercentThreshold: 60,
+  minimumViewTime: 0,
+} as const;
+
+// ─── root ────────────────────────────────────────────────────────────────────
+
+export default function MinimalPinchPagerRepro() {
+  return (
+    <GestureHandlerRootView style={styles.root}>
+      <Pager />
+    </GestureHandlerRootView>
+  );
+}
+
+// ─── pager ───────────────────────────────────────────────────────────────────
+
+function Pager() {
+  const { width, height } = useWindowDimensions();
+
+  // Root-level shared values — mirrors Carousel.tsx
+  const zoom = useSharedValue(1);
+  const isZoomed = useDerivedValue(() => zoom.get() > 1 + ZOOM_EPSILON);
+  const translateX = useSharedValue(0);
+  const translateY = useSharedValue(0);
+  const savedZoom = useSharedValue(1);
+  const savedTranslateX = useSharedValue(0);
+  const savedTranslateY = useSharedValue(0);
+  const activeIndexSV = useSharedValue(0);
+
+  // The native gesture wrapping the FlatList — mirrors Carousel.tsx + Pager.tsx
+  const pagerNativeGesture = useNativeGesture({});
+
+  const sharedValues = {
+    zoom,
+    isZoomed,
+    translateX,
+    translateY,
+    savedZoom,
+    savedTranslateX,
+    savedTranslateY,
+    activeIndexSV,
+  };
+
+  return (
+    <GestureDetector gesture={pagerNativeGesture}>
+      <FlatList
+        data={ITEMS}
+        keyExtractor={(item) => item.id}
+        horizontal
+        pagingEnabled
+        showsHorizontalScrollIndicator={false}
+        getItemLayout={(_, index) => ({
+          length: width,
+          offset: width * index,
+          index,
+        })}
+        viewabilityConfig={VIEWABILITY_CONFIG}
+        onViewableItemsChanged={({ viewableItems }) => {
+          const first = viewableItems[0];
+          if (first?.index != null) activeIndexSV.set(first.index);
+        }}
+        renderItem={({ item, index }) => (
+          <PagerItem
+            index={index}
+            color={item.color}
+            width={width}
+            height={height}
+            pagerNativeGesture={pagerNativeGesture}
+            sharedValues={sharedValues}
+          />
+        )}
+      />
+    </GestureDetector>
+  );
+}
+
+// ─── item ─────────────────────────────────────────────────────────────────────
+
+type SharedValues = {
+  zoom: SharedValue<number>;
+  isZoomed: DerivedValue<boolean>;
+  translateX: SharedValue<number>;
+  translateY: SharedValue<number>;
+  savedZoom: SharedValue<number>;
+  savedTranslateX: SharedValue<number>;
+  savedTranslateY: SharedValue<number>;
+  activeIndexSV: SharedValue<number>;
 };
 
-/**
- * Minimal zoomable cell: SVs + `useAnimatedStyle`, pinch/pan/double-tap composed with
- * `block: pagerNativeGesture` — same wiring pattern as `CarouselItem` + `Pager`.
- */
-function ZoomablePage({
-  pageWidth,
-  pageHeight,
+type PagerItemProps = {
+  index: number;
+  color: string;
+  width: number;
+  height: number;
+  pagerNativeGesture: ReturnType<typeof useNativeGesture>;
+  sharedValues: SharedValues;
+};
+
+function PagerItem({
+  index,
+  color,
+  width,
+  height,
   pagerNativeGesture,
-  label,
-}: ZoomablePageProps) {
-  const scale = useSharedValue(1);
-  const tx = useSharedValue(0);
-  const ty = useSharedValue(0);
-  const savedScale = useSharedValue(1);
-  const savedTx = useSharedValue(0);
-  const savedTy = useSharedValue(0);
+  sharedValues,
+}: PagerItemProps) {
+  const {
+    zoom,
+    isZoomed,
+    translateX,
+    translateY,
+    savedZoom,
+    savedTranslateX,
+    savedTranslateY,
+    activeIndexSV,
+  } = sharedValues;
 
-  const isZoomed = useDerivedValue(() => scale.get() > 1.01);
-
+  // ── pinch ────────────────────────────────────────────────────────────────
   const pinch = usePinchGesture({
     block: pagerNativeGesture,
     onBegin: () => {
-      savedScale.set(scale.get());
+      savedZoom.set(zoom.get());
+      savedTranslateX.set(translateX.get());
+      savedTranslateY.set(translateY.get());
     },
     onUpdate: (e) => {
-      scale.set(savedScale.get() * e.scale);
+      if (e.numberOfPointers !== undefined && e.numberOfPointers < 2) return;
+      zoom.set(
+        Math.min(Math.max(savedZoom.get() * e.scale, MIN_SCALE), MAX_SCALE),
+      );
+    },
+    onDeactivate: () => {
+      if (zoom.get() <= 1 + ZOOM_EPSILON) {
+        zoom.set(withSpring(1, SPRING));
+        translateX.set(withSpring(0, SPRING));
+        translateY.set(withSpring(0, SPRING));
+      }
     },
   });
 
+  const [isZoomedState, setIsZoomedState] = useState(false);
+  useAnimatedReaction(
+    () => isZoomed.get(),
+    (isZoomedNow) => {
+      scheduleOnRN(setIsZoomedState, isZoomedNow);
+    },
+  );
+
+  // ── pan ──────────────────────────────────────────────────────────────────
+  // Pre-fix: pan also has block: pagerNativeGesture.
+  // Hypothesis: this leaves a stale block relation on the pager after zoom
+  // returns to 1x, so the FlatList can no longer scroll via the inner area.
   const pan = usePanGesture({
     block: pagerNativeGesture,
     enabled: isZoomed,
+    // enabled: isZoomedState,
+    minPointers: 1,
+    maxPointers: 1,
+    onTouchesDown: () => {
+      console.log("pan onTouchesDown", { isZoomed: isZoomed.get() });
+    },
     onBegin: () => {
-      savedTx.set(tx.get());
-      savedTy.set(ty.get());
+      savedTranslateX.set(translateX.get());
+      savedTranslateY.set(translateY.get());
     },
     onUpdate: (e) => {
-      tx.set(savedTx.get() + e.translationX);
-      ty.set(savedTy.get() + e.translationY);
+      translateX.set(savedTranslateX.get() + e.translationX);
+      translateY.set(savedTranslateY.get() + e.translationY);
+    },
+    onDeactivate: () => {
+      translateX.set(withSpring(0, SPRING));
+      translateY.set(withSpring(0, SPRING));
     },
   });
 
+  // ── double tap ───────────────────────────────────────────────────────────
   const doubleTap = useTapGesture({
     numberOfTaps: 2,
     requireToFail: pinch,
-    onFinalize: () => {
-      scale.set(1);
-      tx.set(0);
-      ty.set(0);
+    onActivate: () => {
+      if (zoom.get() > 1 + ZOOM_EPSILON) {
+        zoom.set(withSpring(1, SPRING));
+        translateX.set(withSpring(0, SPRING));
+        translateY.set(withSpring(0, SPRING));
+      } else {
+        zoom.set(withSpring(2.5, SPRING));
+      }
     },
   });
 
-  const gesture = useSimultaneousGestures(pinch, pan, doubleTap);
+  const composed = useSimultaneousGestures(pinch, pan, doubleTap);
 
-  const animatedStyle = useAnimatedStyle(() => ({
-    transform: [
-      { translateX: tx.get() },
-      { translateY: ty.get() },
-      { scale: scale.get() },
-    ],
-  }));
+  // Only the active item applies the transform — mirrors CarouselItem.tsx
+  const animatedStyle = useAnimatedStyle(() => {
+    if (activeIndexSV.get() !== index) {
+      return {
+        transform: [{ translateX: 0 }, { translateY: 0 }, { scale: 1 }],
+      };
+    }
+    return {
+      transform: [
+        { translateX: translateX.get() },
+        { translateY: translateY.get() },
+        { scale: zoom.get() },
+      ],
+    };
+  });
+
+  const PADDING = 40;
 
   return (
-    <View style={[styles.page, { width: pageWidth, height: pageHeight }]}>
-      <GestureDetector gesture={gesture}>
-        <Animated.View style={[styles.slot, animatedStyle]}>
-          <Text style={styles.label}>{label}</Text>
+    <View style={[styles.page, { width, height }]}>
+      <GestureDetector gesture={composed}>
+        <Animated.View
+          style={[
+            styles.innerBox,
+            {
+              backgroundColor: color,
+              width: width - PADDING * 2,
+              height: height - PADDING * 2,
+            },
+            animatedStyle,
+          ]}
+        >
+          <Text style={styles.label}>
+            Pinch · Pan · DoubleTap{"\n"}swipe here to test pager
+          </Text>
         </Animated.View>
       </GestureDetector>
     </View>
   );
 }
 
-export default function PagerGestureWorkletsReproScreen() {
-  const { width, height } = useWindowDimensions();
-  const pagerNativeGesture = useNativeGesture(PAGER_NATIVE_GESTURE_CONFIG);
-
-  return (
-    <GestureHandlerRootView>
-      <GestureDetector gesture={pagerNativeGesture}>
-        <FlatList
-          data={[...REPRO_PAGE_KEYS]}
-          keyExtractor={(k) => k}
-          horizontal
-          pagingEnabled
-          style={styles.list}
-          windowSize={3}
-          initialNumToRender={2}
-          maxToRenderPerBatch={2}
-          removeClippedSubviews
-          getItemLayout={(_, index) => ({
-            length: width,
-            offset: width * index,
-            index,
-          })}
-          renderItem={({ item }) => (
-            <ZoomablePage
-              pageWidth={width}
-              pageHeight={height}
-              pagerNativeGesture={pagerNativeGesture}
-              label={`Page ${item}`}
-            />
-          )}
-        />
-      </GestureDetector>
-    </GestureHandlerRootView>
-  );
-}
+// ─── styles ──────────────────────────────────────────────────────────────────
 
 const styles = StyleSheet.create({
-  list: { flex: 1 },
+  root: { flex: 1, backgroundColor: "#333" },
   page: {
-    backgroundColor: "#1a1a1a",
-    justifyContent: "center",
     alignItems: "center",
+    justifyContent: "center",
+    backgroundColor: "#555",
   },
-  slot: {
-    width: "85%",
-    height: "70%",
+  innerBox: {
     borderRadius: 16,
-    backgroundColor: "coral",
-    justifyContent: "center",
     alignItems: "center",
-    overflow: "visible",
+    justifyContent: "center",
   },
-  label: { color: "#111", fontSize: 18, fontWeight: "600" },
+  label: {
+    color: "#fff",
+    fontSize: 16,
+    fontWeight: "600",
+    textAlign: "center",
+    lineHeight: 24,
+  },
 });
