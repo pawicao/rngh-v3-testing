@@ -56,6 +56,7 @@ const ZOOM_EPSILON = 0.001;
 const MIN_SCALE = 0.8;
 const MAX_SCALE = 6;
 const SPRING = { overshootClamping: true } as const;
+const PADDING = 40;
 
 const COLORS = ["#E57373", "#81C784", "#64B5F6", "#FFD54F", "#BA68C8"];
 const ITEMS = COLORS.map((color, i) => ({ id: String(i), color }));
@@ -178,6 +179,15 @@ function PagerItem({
     activeIndexSV,
   } = sharedValues;
 
+  const hasPinchStartFocal = useSharedValue(false);
+  const pinchStartFocalX = useSharedValue(0);
+  const pinchStartFocalY = useSharedValue(0);
+  const lastFocalX = useSharedValue(0);
+  const lastFocalY = useSharedValue(0);
+
+  const centerX = (width - PADDING * 2) / 2;
+  const centerY = (height - PADDING * 2) / 2;
+
   // ── pinch ────────────────────────────────────────────────────────────────
   const pinch = usePinchGesture({
     block: pagerNativeGesture,
@@ -185,12 +195,32 @@ function PagerItem({
       savedZoom.set(zoom.get());
       savedTranslateX.set(translateX.get());
       savedTranslateY.set(translateY.get());
+      hasPinchStartFocal.set(false);
     },
     onUpdate: (e) => {
       if (e.numberOfPointers !== undefined && e.numberOfPointers < 2) return;
-      zoom.set(
-        Math.min(Math.max(savedZoom.get() * e.scale, MIN_SCALE), MAX_SCALE),
-      );
+
+      if (!hasPinchStartFocal.get()) {
+        pinchStartFocalX.set(e.focalX);
+        pinchStartFocalY.set(e.focalY);
+        hasPinchStartFocal.set(true);
+      }
+
+      const next = applyPinchTransform({
+        savedScale: savedZoom.get(),
+        pinchScale: e.scale,
+        minScale: MIN_SCALE,
+        maxScale: MAX_SCALE,
+        savedTranslate: { x: savedTranslateX.get(), y: savedTranslateY.get() },
+        startFocal: { x: pinchStartFocalX.get(), y: pinchStartFocalY.get() },
+        currentFocal: { x: e.focalX, y: e.focalY },
+        center: { x: centerX, y: centerY },
+      });
+      lastFocalX.set(e.focalX);
+      lastFocalY.set(e.focalY);
+      zoom.set(next.scale);
+      translateX.set(next.translate.x);
+      translateY.set(next.translate.y);
     },
     onDeactivate: () => {
       if (zoom.get() <= 1 + ZOOM_EPSILON) {
@@ -219,6 +249,7 @@ function PagerItem({
     // enabled: isZoomedState,
     minPointers: 1,
     maxPointers: 1,
+    averageTouches: true,
     onTouchesDown: () => {
       console.log("pan onTouchesDown", { isZoomed: isZoomed.get() });
     },
@@ -269,8 +300,6 @@ function PagerItem({
     };
   });
 
-  const PADDING = 40;
-
   return (
     <View style={[styles.page, { width, height }]}>
       <GestureDetector gesture={composed}>
@@ -292,6 +321,50 @@ function PagerItem({
       </GestureDetector>
     </View>
   );
+}
+
+// ─── math ────────────────────────────────────────────────────────────────────
+
+type Vector = { x: number; y: number };
+
+function applyPinchTransform({
+  savedScale,
+  pinchScale,
+  minScale,
+  maxScale,
+  savedTranslate,
+  startFocal,
+  currentFocal,
+  center,
+}: {
+  savedScale: number;
+  pinchScale: number;
+  minScale: number;
+  maxScale: number;
+  savedTranslate: Vector;
+  startFocal: Vector;
+  currentFocal: Vector;
+  center: Vector;
+}): { scale: number; translate: Vector } {
+  "worklet";
+  const targetScale = Math.min(
+    Math.max(savedScale * pinchScale, minScale),
+    maxScale,
+  );
+  const scaleFactor = targetScale / savedScale;
+  return {
+    scale: targetScale,
+    translate: {
+      x:
+        currentFocal.x -
+        center.x -
+        scaleFactor * (startFocal.x - center.x - savedTranslate.x),
+      y:
+        currentFocal.y -
+        center.y -
+        scaleFactor * (startFocal.y - center.y - savedTranslate.y),
+    },
+  };
 }
 
 // ─── styles ──────────────────────────────────────────────────────────────────
